@@ -41,16 +41,62 @@ or merely labelled.
 ## Deployment
 
 Deploy as a CGI script under `mod_cgid` / `mod_cgi` — the `__main__` block
-bridges the WSGI app to CGI via `wsgiref`:
+bridges the WSGI app to CGI via `wsgiref` — or import the `application`
+callable directly under `mod_wsgi`.
+
+### Example: CGI directory index (recommended)
+
+Run the lister as a CGI script and wire it in as the `DirectoryIndex`, so it
+replaces `mod_autoindex` for any directory without an index file:
 
 ```apache
-ScriptAlias /index.cgi /path/to/dirlister.py
+# These belong at server scope (load once).
+LoadModule cgid_module modules/mod_cgid.so
+
+<VirtualHost *:80>
+    ServerName  files.example.com
+    DocumentRoot /srv/www
+
+    # Make the lister runnable as CGI at a stable URL.
+    ScriptAlias /dirlister.cgi /usr/local/lib/dirlister/dirlister.py
+
+    # Confine the lister to the document root.
+    SetEnv DIRLISTER_ROOT /srv/www
+
+    <Directory /srv/www>
+        # Replace the built-in autoindex; FollowSymLinks lets Apache serve
+        # the symlinked content the lister links to.
+        Options -Indexes +FollowSymLinks
+
+        # A directory request with no index file is internally redirected to
+        # the lister; the original directory path arrives in REDIRECT_URL.
+        DirectoryIndex /dirlister.cgi
+
+        Require all granted
+    </Directory>
+</VirtualHost>
 ```
 
-Or import the `application` callable directly under `mod_wsgi`:
+### Example: mod_wsgi
+
+Point `WSGIScriptAlias` at the file and mod_wsgi imports `application`
+directly. Mount it on the prefix you want listed (it only handles directory
+requests; let Apache serve files normally):
 
 ```apache
-WSGIScriptAlias / /path/to/dirlister.py
+LoadModule wsgi_module modules/mod_wsgi.so
+
+<VirtualHost *:80>
+    ServerName  files.example.com
+    DocumentRoot /srv/www
+
+    SetEnv DIRLISTER_ROOT /srv/www
+    WSGIScriptAlias /browse /usr/local/lib/dirlister/dirlister.py
+
+    <Directory /usr/local/lib/dirlister>
+        Require all granted
+    </Directory>
+</VirtualHost>
 ```
 
 The serving root is resolved per request, so it works correctly under both
