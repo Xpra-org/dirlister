@@ -13,6 +13,10 @@ See the Apache config that accompanies this file.
 Config via environment (set with Apache SetEnv, or just edit the constants):
   DIRLISTER_ROOT        filesystem root this lister may expose (default /srv/www)
   DIRLISTER_URL_PREFIX  URL prefix that maps to DIRLISTER_ROOT  (default /)
+                        When neither is set, both are auto-detected from
+                        Apache's CONTEXT_DOCUMENT_ROOT / CONTEXT_PREFIX, so a
+                        directory reached through an Alias lists correctly
+                        without per-prefix configuration.
   DIRLISTER_DEBUG       set to "1" to emit request/config diagnostics instead
                         of a listing (leaks paths + env; never enable in prod)
 """
@@ -25,25 +29,50 @@ import time
 from urllib.parse import quote, unquote, urlsplit
 
 DEFAULT_ROOT = "/srv/www"                   # last-resort default
-BASE_URL = os.environ.get("DIRLISTER_URL_PREFIX", "/")
 
 
-def base_dir_for(environ):
-    """Filesystem root this lister may expose, resolved per request.
+def _var(environ, name):
+    """Read a request variable from the WSGI environ, then the process env.
 
-    Read from the request environ first so this also works under mod_wsgi,
-    where SetEnv values and DOCUMENT_ROOT live in the WSGI environ rather than
-    the process environment (computing this once at import time would pin every
-    request to the fallback root). Fall back to os.environ -- CGI exposes these
-    as real env vars -- and finally a hard default. None of these keys are
+    mod_wsgi exposes SetEnv values and Apache's CGI-style variables in the
+    request environ; CGI exposes them as real env vars. None of these keys are
     HTTP_*-prefixed, so a client cannot inject them via request headers.
     """
-    root = (environ.get("DIRLISTER_ROOT")       # explicit override (recommended)
-            or os.environ.get("DIRLISTER_ROOT")
-            or environ.get("DOCUMENT_ROOT")     # auto-match the vhost
-            or os.environ.get("DOCUMENT_ROOT")
-            or DEFAULT_ROOT)
-    return os.path.realpath(root)
+    return environ.get(name) or os.environ.get(name)
+
+
+def context_for(environ):
+    """(filesystem root, URL prefix) that the requested directory is served from.
+
+    Resolved per request, so this works under mod_wsgi too, where one worker
+    serves many URLs -- computing it once at import time would pin every
+    request to whichever configuration was live at import.
+
+    Under DirectoryIndex we are reached through an internal redirect, which
+    re-runs Apache's config against *this script's* URL: the unprefixed
+    CONTEXT_* pair then describes the lister's own ScriptAlias rather than the
+    directory the client asked for. Apache keeps the original request's
+    variables under a REDIRECT_ prefix, so inside a redirect those are the
+    authoritative ones.
+    """
+    pre = "REDIRECT_" if _var(environ, "REDIRECT_URL") else ""
+
+    # Explicit configuration wins. SetEnv at vhost scope survives the internal
+    # redirect unprefixed, while SetEnv scoped to the listed directory reaches
+    # us only as REDIRECT_*, so accept either spelling.
+    root = _var(environ, pre + "DIRLISTER_ROOT") or _var(environ, "DIRLISTER_ROOT")
+    prefix = (_var(environ, pre + "DIRLISTER_URL_PREFIX")
+              or _var(environ, "DIRLISTER_URL_PREFIX"))
+    if not (root or prefix):
+        # Auto-detect: CONTEXT_* describe whichever Alias the URL fell under.
+        # For a path served straight out of the document root they degrade to
+        # DOCUMENT_ROOT and "", i.e. exactly the un-aliased behaviour.
+        root = _var(environ, pre + "CONTEXT_DOCUMENT_ROOT")
+        prefix = _var(environ, pre + "CONTEXT_PREFIX")
+        if not root:
+            root, prefix = _var(environ, "DOCUMENT_ROOT"), None
+    # Normalise to a leading slash and no trailing one ("/" for the root).
+    return os.path.realpath(root or DEFAULT_ROOT), "/" + (prefix or "").strip("/")
 # Treat links whose target lies outside BASE_DIR as followable links, or just
 # label them? False = label as "outside" and do not turn the name into a link.
 ALLOW_ESCAPING_LINKS = False
@@ -168,11 +197,16 @@ def url_path_from_environ(environ):
     return unquote(urlsplit(raw).path)
 
 
-def resolve_fs_dir(url_path, base_dir):
+def resolve_fs_dir(url_path, base_dir, prefix):
     """Map a decoded URL path to a filesystem dir, refusing to escape base_dir."""
     rel = url_path
-    if BASE_URL != "/" and rel.startswith(BASE_URL):
-        rel = rel[len(BASE_URL):]
+    if prefix != "/":
+        # Match on a path-segment boundary, so a /lts/dists prefix does not
+        # also swallow the start of an unrelated /lts/distsfoo.
+        if rel == prefix:
+            rel = ""
+        elif rel.startswith(prefix + "/"):
+            rel = rel[len(prefix):]
     rel = rel.lstrip("/")
     target = os.path.realpath(os.path.join(base_dir, rel))
     if target != base_dir and not target.startswith(base_dir + os.sep):
@@ -180,10 +214,10 @@ def resolve_fs_dir(url_path, base_dir):
     return target
 
 
-def url_for_resolved(resolved, base_dir, is_dir):
+def url_for_resolved(resolved, base_dir, is_dir, prefix):
     """Map an in-root absolute filesystem path back to its canonical URL.
 
-    Inverse of resolve_fs_dir (base_dir -> BASE_URL). Returns None when the
+    Inverse of resolve_fs_dir (base_dir -> prefix). Returns None when the
     path lies outside base_dir, so an escaping symlink target never gets a
     navigable href even if ALLOW_ESCAPING_LINKS is on.
     """
@@ -193,7 +227,7 @@ def url_for_resolved(resolved, base_dir, is_dir):
         rel = resolved[len(base_dir) + 1:]
     else:
         return None
-    href = BASE_URL.rstrip("/") + "/" + "/".join(
+    href = prefix.rstrip("/") + "/" + "/".join(
         quote(p) for p in rel.split(os.sep) if p)
     if is_dir and not href.endswith("/"):
         href += "/"
@@ -231,7 +265,7 @@ def describe_entry(entry, base_dir):
     return info
 
 
-def render_row(e, base_dir):
+def render_row(e, base_dir, prefix):
     name = html.escape(e["name"])
     is_dir = e["is_dir"]
     display = name + ("/" if is_dir else "")
@@ -242,7 +276,7 @@ def render_row(e, base_dir):
         target = html.escape(e["target"] or "?")
         # Make the referent itself navigable, pointing at its canonical
         # location in the tree -- only for targets that resolve inside the root.
-        tgt_url = (url_for_resolved(e["resolved"], base_dir, is_dir)
+        tgt_url = (url_for_resolved(e["resolved"], base_dir, is_dir, prefix)
                    if kind in ("dir", "file") else None)
         if tgt_url:
             tgt_html = (f'<a class="tgt {kind}" '
@@ -273,18 +307,19 @@ def render_row(e, base_dir):
             f'<td class="m">{mtime}</td><td class="t">{typ}</td></tr>')
 
 
-def render_listing(url_path, fs_dir, base_dir):
+def render_listing(url_path, fs_dir, base_dir, prefix):
     with os.scandir(fs_dir) as it:
         entries = [describe_entry(e, base_dir) for e in it if not is_ignored(e.name)]
     entries.sort(key=lambda e: (not e["is_dir"], natkey(e["name"])))
 
     rows = [HEADER_ROW]
-    if url_path.rstrip("/"):
+    # No ../ at the top of the served tree: it would point above the mount.
+    if url_path.rstrip("/") != prefix.rstrip("/"):
         parent = url_path.rstrip("/").rsplit("/", 1)[0] + "/"
         rows.append(f'<tr>{icon_cell()}<td class="n"><a href='
                     f'"{html.escape(quote(parent))}">../</a></td>'
                     f'<td></td><td></td><td class="t">dir</td></tr>')
-    rows.extend(render_row(e, base_dir) for e in entries)
+    rows.extend(render_row(e, base_dir, prefix) for e in entries)
 
     title = html.escape("Index of " + url_path)
     return ("<!DOCTYPE html>\n<html><head><meta charset='utf-8'>"
@@ -293,24 +328,28 @@ def render_listing(url_path, fs_dir, base_dir):
 
 
 def debug_dump(environ, start_response):
-    base_dir = base_dir_for(environ)
+    base_dir, prefix = context_for(environ)
     url_path = url_path_from_environ(environ)
     if not url_path.endswith("/"):
         url_path += "/"
-    fs_dir = resolve_fs_dir(url_path, base_dir)
+    fs_dir = resolve_fs_dir(url_path, base_dir, prefix)
     lines = [
         "dirlister debug",
-        f"BASE_DIR (DIRLISTER_ROOT)        = {base_dir!r}",
-        f"BASE_URL (DIRLISTER_URL_PREFIX)  = {BASE_URL!r}",
-        f"REDIRECT_URL = {environ.get('REDIRECT_URL')!r}",
-        f"REQUEST_URI  = {environ.get('REQUEST_URI')!r}",
-        f"PATH_INFO    = {environ.get('PATH_INFO')!r}",
-        f"SCRIPT_NAME  = {environ.get('SCRIPT_NAME')!r}",
-        f"DOCUMENT_ROOT= {environ.get('DOCUMENT_ROOT')!r}",
+        f"base_dir (root)   = {base_dir!r}",
+        f"prefix (url)      = {prefix!r}",
         f"resolved url_path = {url_path!r}",
         f"resolved fs_dir   = {fs_dir!r}",
         f"fs_dir is a dir   = {fs_dir is not None and os.path.isdir(fs_dir)}",
+        "",
+        # Dump everything rather than a curated list: which variable actually
+        # carries an Alias target varies with how the lister is invoked
+        # (DirectoryIndex/CGI, mod_actions, mod_wsgi), and a hand-picked list
+        # hides the one you need. HTTP_* are client-controlled and just noise.
+        "-- request variables --",
     ]
+    merged = {**os.environ, **environ}
+    lines += [f"{k}={merged[k]!r}"
+              for k in sorted(merged) if not k.startswith(("HTTP_", "wsgi."))]
     body = "\n".join(lines).encode("utf-8")
     start_response("200 OK", [("Content-Type", "text/plain; charset=utf-8"),
                               ("Content-Length", str(len(body)))])
@@ -328,14 +367,14 @@ def application(environ, start_response):
         return [data]
 
     try:
-        base_dir = base_dir_for(environ)
+        base_dir, prefix = context_for(environ)
         url_path = url_path_from_environ(environ)
         if not url_path.endswith("/"):
             url_path += "/"
-        fs_dir = resolve_fs_dir(url_path, base_dir)
+        fs_dir = resolve_fs_dir(url_path, base_dir, prefix)
         if fs_dir is None or not os.path.isdir(fs_dir):
             return reply("404 Not Found", "<h1>404 Not Found</h1>")
-        return reply("200 OK", render_listing(url_path, fs_dir, base_dir))
+        return reply("200 OK", render_listing(url_path, fs_dir, base_dir, prefix))
     except PermissionError:
         return reply("403 Forbidden", "<h1>403 Forbidden</h1>")
     except OSError:

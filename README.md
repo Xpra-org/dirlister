@@ -29,13 +29,21 @@ of the script:
 
 | Variable               | Default     | Purpose                                            |
 | ---------------------- | ----------- | -------------------------------------------------- |
-| `DIRLISTER_ROOT`       | `/srv/www`  | Filesystem root this lister may expose.            |
-| `DIRLISTER_URL_PREFIX` | `/`         | URL prefix that maps to `DIRLISTER_ROOT`.          |
+| `DIRLISTER_ROOT`       | auto        | Filesystem root this lister may expose.            |
+| `DIRLISTER_URL_PREFIX` | auto        | URL prefix that maps to `DIRLISTER_ROOT`.          |
 | `DIRLISTER_ICON_BASE`  | `/icons/`   | URL prefix for icon images (set `""` to disable).  |
 | `DIRLISTER_DEBUG`      | unset       | Set to `"1"` to emit request/config diagnostics.   |
 
+When neither `DIRLISTER_ROOT` nor `DIRLISTER_URL_PREFIX` is set, the pair is
+detected per request from Apache's `CONTEXT_DOCUMENT_ROOT` / `CONTEXT_PREFIX`,
+which name whichever `Alias` the requested URL fell under. A path served
+straight out of the document root reports the document root and an empty
+prefix, so the default behaviour is unchanged — but a directory reached
+through an `Alias` also resolves correctly, with no configuration. Set the
+variables explicitly only to serve a subtree narrower than the `Alias` target.
+
 `ALLOW_ESCAPING_LINKS` (a constant in the script, default `False`) controls
-whether links whose target lies outside `DIRLISTER_ROOT` are made followable
+whether links whose target lies outside the served root are made followable
 or merely labelled.
 
 ## Deployment
@@ -76,6 +84,47 @@ LoadModule cgid_module modules/mod_cgid.so
     </Directory>
 </VirtualHost>
 ```
+
+### Example: listing an `Alias`ed prefix
+
+An `Alias` maps a URL prefix onto a directory that need not sit under the
+document root, so the URL path cannot be appended to `DocumentRoot` to find
+the directory. The lister reads the alias from `CONTEXT_DOCUMENT_ROOT` /
+`CONTEXT_PREFIX`, so this needs no extra configuration:
+
+```apache
+<VirtualHost *:443>
+    ServerName  files.example.com
+    DocumentRoot /var/www/htdocs
+
+    ScriptAlias /dirlister.cgi /usr/local/lib/dirlister/dirlister.py
+
+    # /lts/dists/ is served from a directory named lts
+    Alias /lts/dists /var/www/htdocs/lts
+
+    <Directory /var/www/htdocs/lts>
+        Options -Indexes +FollowSymLinks
+        DirectoryIndex /dirlister.cgi
+        Require all granted
+    </Directory>
+</VirtualHost>
+```
+
+Note that a `DirectoryIndex` request reaches the lister through an *internal
+redirect*, which re-runs the configuration against `/dirlister.cgi`. Two
+consequences are worth knowing:
+
+- The unprefixed `CONTEXT_*` variables then describe the lister's own
+  `ScriptAlias`, not the listed directory. The originals survive as
+  `REDIRECT_CONTEXT_*`, which is what the lister reads when it sees
+  `REDIRECT_URL`.
+- `SetEnv DIRLISTER_ROOT` placed inside a `<Directory>` or `<Location>` block
+  likewise arrives as `REDIRECT_DIRLISTER_ROOT`. The lister accepts either
+  spelling, so per-directory `SetEnv` works — but only a vhost-scope `SetEnv`
+  arrives unprefixed, and it applies to every path in the vhost.
+
+Set `DIRLISTER_DEBUG` to `1` to dump the request variables actually received
+and see which ones carry the alias, rather than guessing.
 
 ### Example: mod_wsgi
 
