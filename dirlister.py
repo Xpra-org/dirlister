@@ -132,6 +132,7 @@ CSS = (
     ".badge.broken{background:#b00}.badge.outside{background:#b8860b}"
     ".t{color:#888}"
     "td.i{width:16px;padding-right:.4rem}"
+    "tr:has(:target){background:#fff3b0}"
     "td.i img{width:16px;height:16px;vertical-align:middle;border:0}"
 )
 
@@ -265,6 +266,36 @@ def describe_entry(entry, base_dir):
     return info
 
 
+def anchor_prefixes(name):
+    """Fragment ids a row offers for its name, broadest first.
+
+    Every leading run of '-'-separated words, up to the first word that looks
+    like a version or carries an extension (starts with a digit or contains a
+    '.'), then the full name itself. So "Xpra-Light-x86_64_6.4-r0.msi" offers
+    #xpra, #xpra-light and #xpra-light-x86_64_6.4-r0.msi, letting a page link
+    to a whole family of files rather than one release.
+    """
+    ids = []
+    words = name.split("-")
+    for i, word in enumerate(words[:-1]):
+        if not word or word[0].isdigit() or "." in word:
+            break
+        ids.append("-".join(words[:i + 1]))
+    ids.append(name)
+    # Lowercase so links need not match the file's capitalisation (and
+    # Foo-* / foo-* share one anchor); HTML ids may not contain whitespace.
+    return [re.sub(r"\s", "_", i.lower()) for i in ids]
+
+
+def assign_anchors(entries):
+    """Give each id to the first (topmost) row that offers it, so #go-xpra
+    lands on the first go-xpra-* entry and ids stay unique on the page."""
+    seen = set()
+    for e in entries:
+        e["anchors"] = [i for i in anchor_prefixes(e["name"]) if i not in seen]
+        seen.update(e["anchors"])
+
+
 def render_row(e, base_dir, prefix):
     name = html.escape(e["name"])
     is_dir = e["is_dir"]
@@ -302,7 +333,9 @@ def render_row(e, base_dir, prefix):
     size = "\u2014" if is_dir else human_size(e["size"])
     mtime = (time.strftime("%Y-%m-%d %H:%M", time.localtime(e["mtime"]))
              if e["mtime"] else "\u2014")
-    return (f'<tr>{icon_cell(e)}<td class="n">{namecell}</td>'
+    anchors = "".join(f'<a id="{html.escape(i)}"></a>'
+                      for i in e.get("anchors", ()))
+    return (f'<tr>{icon_cell(e)}<td class="n">{anchors}{namecell}</td>'
             f'<td class="s">{size}</td>'
             f'<td class="m">{mtime}</td><td class="t">{typ}</td></tr>')
 
@@ -311,6 +344,7 @@ def render_listing(url_path, fs_dir, base_dir, prefix):
     with os.scandir(fs_dir) as it:
         entries = [describe_entry(e, base_dir) for e in it if not is_ignored(e.name)]
     entries.sort(key=lambda e: (not e["is_dir"], natkey(e["name"])))
+    assign_anchors(entries)
 
     rows = [HEADER_ROW]
     # No ../ at the top of the served tree: it would point above the mount.

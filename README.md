@@ -20,6 +20,10 @@ Pure stdlib, no third-party dependencies.
 - VersionSort + case-insensitive ordering (so `file-2` sorts before `file-10`).
 - Per-type icons ported from `mod_autoindex` `AddIcon`, served from Apache's
   standard `/icons/` alias.
+- Every row carries lowercase fragment anchors for its full name and for each leading
+  `-`-separated prefix (stopping at a version or extension), so
+  `.../x86_64/#xpra-light` or `#go-xpra` jumps to the first matching entry,
+  which is highlighted.
 - Hides dotfiles and other ignored names (mirrors `IndexIgnore`).
 
 ## Configuration
