@@ -356,9 +356,14 @@ def render_listing(url_path, fs_dir, base_dir, prefix):
     rows.extend(render_row(e, base_dir, prefix) for e in entries)
 
     title = html.escape("Index of " + url_path)
-    return ("<!DOCTYPE html>\n<html><head><meta charset='utf-8'>"
-            f"<title>{title}</title><style>{CSS}</style></head>"
-            f"<body><h1>{title}</h1><table>{''.join(rows)}</table></body></html>")
+    # One CSS rule and one table row per line, so view-source stays readable.
+    css = "".join(f"  {rule}}}\n" for rule in CSS.split("}") if rule)
+    body = "".join(f"  {row}\n" for row in rows)
+    return ("<!DOCTYPE html>\n"
+            "<html>\n<head>\n<meta charset='utf-8'>\n"
+            f"<title>{title}</title>\n<style>\n{css}</style>\n</head>\n"
+            f"<body>\n<h1>{title}</h1>\n<table>\n{body}</table>\n"
+            "</body>\n</html>\n")
 
 
 def debug_dump(environ, start_response):
